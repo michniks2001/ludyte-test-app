@@ -1,8 +1,8 @@
 # AI Ad Campaign Generator
 
-This local FastAPI backend turns structured campaign briefs into single-video Ludyte Tasks. The campaign API, read-only connection diagnostic and standalone generation script use the same FastMCP client implementation and desktop OAuth flow. The REST API keeps campaign history in a local SQLite database. The backend is an MCP consumer and has no frontend.
+This local FastAPI backend turns structured campaign briefs into single-video Ludyte Tasks. The campaign API, read-only connection diagnostic and standalone generation script use the same FastMCP client implementation and desktop OAuth flow. The REST API keeps campaign history in a local SQLite database. Campaign Studio is the local React interface. Only the backend connects to Ludyte MCP.
 
-## Local setup
+## Start the application
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and use Python 3.12 or newer. From the project root, run
 
@@ -10,6 +10,16 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and use Py
 uv sync --locked
 uv run fastapi dev
 ```
+
+Leave FastAPI running. In a second terminal at the project root, start the frontend using npm and Node.js 20.19+ on the 20.x line or 22.12 and newer. The local checks used Node 24.
+
+```sh
+cd frontend
+npm install
+npm run dev
+```
+
+Open [Campaign Studio](http://127.0.0.1:5173/). Use the local URL printed by Vite if the default port is occupied. You can also use `npm ci` for a clean install from the lockfile. Keep both development servers on loopback. There is no application login. Use one FastAPI worker and one local Ludyte account.
 
 The project uses FastAPI 0.170.4 with the `standard` and `mcp` extras, FastMCP 4.2.12 pulled in by FastAPI, Pydantic Settings, SQLite via aiosqlite, OS keyring storage, and pytest. The lockfile records the resolved versions. There is no separately installed MCP SDK.
 
@@ -20,6 +30,45 @@ curl -i http://127.0.0.1:8000/api/health
 ```
 
 Expect HTTP 200 and `{"status":"ok"}`. The [application lifespan](https://fastapi.tiangolo.com/advanced/events/) creates the service and closes it on shutdown. The service defers keyring access and network connections until a provider operation is needed. Health checks require neither Ludyte access nor browser consent.
+
+## Campaign Studio
+
+### Routes and workflow
+
+| Route | What you can do |
+| --- | --- |
+| `/` | Search persistent history by campaign or brand, filter by status, and play the latest completed video |
+| `/campaigns/new` | Enter the campaign, audience, objective and creative direction. Choose delivery and audio settings. |
+| `/campaigns/:campaignId` | Review the saved brief, start or follow generation, answer questions, resume an existing Task and open the result |
+
+1. Choose **New campaign**. The default is a 10-second vertical Instagram Reel with audio. Choose **Silent video** for `no_audio` or **Generate with audio** for `prompt_only`. Optional audio instructions can request original music or narration. Durations and aspect ratios come from the previously observed account options below. FastAPI validates current availability before submission.
+2. Choose **Save draft**. The workspace shows the backend-generated creative brief and settings. Saving makes no generation request. The API currently has no draft editing or regeneration operation.
+3. Choose **Generate video**, review the credit warning and confirm only if you want to start a real generation. The workspace checks cached status every four seconds during active work. Each check finishes before the next delay begins. Navigating away stops browser polling. FastAPI can continue monitoring independently.
+4. For **Needs input**, review the supplied instructions and respond explicitly. Simple fields use form controls. For complex schemas, supply an answer as a JSON object matching the displayed schema. The backend validates the ID, revision and answer. For editor-only requests, follow **Ludyte Task**, complete the step and choose **Check for updates**.
+5. **Resume monitoring** checks the original generation after a restart, timeout or disconnection. It cannot replay a submission. When a write is uncertain and IDs are missing, inspect Ludyte before doing anything else. See the recovery section below. **Cancel generation** requires confirmation. The API checks whether cancellation is supported for a known run and may return 409. Only a confirmed provider status shows as cancelled.
+6. Play a completed video in the native player or choose **Open video** to use its authorized URL. The browser may offer saving from that tab. Signed links are temporary. The player requests a new result on expiry and offers **Refresh link** if playback fails. Saved details and the Task link remain available when supplied by the backend. Keep signed URLs private.
+
+### Frontend implementation
+
+The React and TypeScript application lives in `frontend/`. React Router handles direct navigation and refreshes through Vite’s SPA fallback. The development proxy in `vite.config.ts` forwards relative `/api` requests to `http://127.0.0.1:8000`. No browser MCP credentials or CORS changes are needed. The production build is a static bundle and requires an equivalent API route and SPA fallback if served separately.
+
+- `src/App.tsx` contains the responsive navigation and route definitions. `src/pages/` contains the library, builder and workspace.
+- `src/types/campaign.ts` and `src/lib/api.ts` model the existing FastAPI responses and operations. `src/hooks/useCampaignStatus.ts` coordinates status reads and explicit actions.
+- `src/components/` contains the native player, confirmation dialog, status displays and schema-driven response form. The app keeps signed links in component memory and requests API data with caching disabled. Media loads directly from the authorized URL. The API provides no thumbnails or caption tracks. History rows use aspect-ratio outlines. The unfiltered library requests just one featured video, which may require backend OAuth to refresh its link.
+- [The design system](frontend/DESIGN.md) documents the graphite surfaces, lime accent, Geist typography, focus states and responsive layout. Tailwind CSS and `src/index.css` supply styles. Lucide provides the interface icons.
+
+### Frontend checks
+
+From `frontend/`, run
+
+```sh
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+Vitest and Testing Library mock API traffic. The browser checks used an existing completed Builders NYC video for playback, a separate temporary FastAPI database for draft creation and mocked responses for recovery and plan review. No new live generation was submitted during frontend validation.
 
 ## Campaign REST API
 
