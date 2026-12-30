@@ -1,6 +1,6 @@
 # AI Ad Campaign Generator
 
-Phase 1 provides a FastAPI health endpoint and a local, read-only diagnostic for Ludyte's remote MCP server. The diagnostic signs in through a browser, lists tool definitions and input schemas, and reads the capability catalog. There is no generation endpoint, frontend, database, or MCP server.
+This Python backend provides a FastAPI health endpoint, a read-only MCP diagnostic and an interactive single-video generation script. The diagnostic signs in through a browser, lists tool definitions and input schemas, and reads the capability catalog. There is no generation endpoint, frontend, database, or MCP server.
 
 ## Local setup
 
@@ -32,6 +32,8 @@ The defaults work on a desktop with an unlocked OS keyring. To override them, co
 | `LOG_LEVEL` | `INFO` | Backend log level. SDK and HTTP traces are suppressed to protect OAuth data. |
 | `LUDYTE_CALLBACK_PORT` | `8765` | Local browser callback port between 1024 and 65535 |
 | `LUDYTE_TOKEN_STORAGE` | `keyring` | Use the secure OS keyring or choose `memory` for one process only. |
+| `LUDYTE_OPERATION_TIMEOUT` | `35` | Timeout in seconds for each generation tool call |
+| `LUDYTE_WAIT_TIMEOUT` | `1200` | Overall seconds to monitor a turn before pausing locally |
 
 Keep credentials out of the source tree and `.env`. Use a secure OS keyring backend. On Linux, the live check used Secret Service in the desktop login session.
 
@@ -65,7 +67,7 @@ The verified account returned **40 tools and 8 capabilities**. The catalog can c
 - `list_capabilities`, `get_capability_contract`, and `get_capability_options` expose discovery information.
 - `video.generate` version 2 describes reruns of a prompt already confirmed READY on the Ludyte website. It lists `start_run`, `get_run`, and `cancel_run`.
 - `ludyte.task-agent` version 1.22.0 describes new video requests through `create_session` and `send_message`. The account reported MiniMax H3 and MiniMax H3 (motion control) as available, with text, image, video, and audio inputs and durations of 5–15 seconds in whole seconds or 30 seconds. The tool list also included `open_video_motion`.
-- Generation operations were inspected through their definitions only. Their execution and output quality remain untested.
+- The connection diagnostic remains read-only. Generation is isolated in the separate script below.
 
 ### Troubleshooting
 
@@ -73,12 +75,56 @@ The verified account returned **40 tools and 8 capabilities**. The catalog can c
 - If the browser cannot reach the callback, use a browser on the same machine, free the callback port or change it, and retry. A port change requires a fresh registration. Headless login and multi-user authorization are outside Phase 1.
 - If consent is denied or times out, rerun the diagnostic. For network errors, verify DNS, HTTPS access, and the endpoint. Do not share callback URLs, token values, or keyring contents.
 
+## Generate one Builders NYC ad
+
+Run this command from a desktop terminal with your Ludyte account available. It can consume credits after confirmation.
+
+```sh
+uv run python -m scripts.test_generation
+```
+
+1. Review the brief and settings after live discovery. The script requests one silent 10-second video in 9:16. Instagram Reels and the cinematic technology style are instructions in the text. Neither is an MCP parameter.
+2. Type `GENERATE` to create the Task and submit the brief. Any other input stops before the first write. Direct mode can start generation immediately.
+3. Keep the printed session ID and Task run ID. The script shows status changes and prints a resume command. Closing the terminal stops monitoring only.
+4. If Ludyte asks a question, read its prompt, context, pending questions and response schema. Supply your own JSON object matching that schema. For plan review, type `approve` or `cancel` explicitly. Press Enter to pause. If the provider requires its visual editor, open the Task in Ludyte, finish the step there and resume.
+5. When a video asset is returned, the script prints the run ID, result reference, available asset ID, content type and link expiration. Answer `y` to save an available MP4 in the ignored `outputs/` directory. The signed URL stays in memory. If the link is missing or expired, recheck the run or open the returned Task page while signed in to the same account. A Task page is separate from a media link.
+
+To resume, substitute the identifiers printed by the script. Use the latest Task message run as the second argument. Resume reads existing state and does not submit the initial brief again.
+
+```sh
+uv run python -m scripts.test_generation --resume SESSION_ID TASK_RUN_ID
+```
+
+To request cancellation of the Task run or its direct video child, add `--cancel RUN_ID` to the resume command and type `CANCEL` at the prompt. Cancellation is best effort. Check for an actual `cancelled` state. A local timeout, an interrupted connection, or a cancellation request leaves the outcome uncertain. Check the existing Task before considering any new request.
+
+### Service and live contracts
+
+`backend/services/ludyte.py` owns the authenticated FastMCP connection, checks advertised tool names and input schemas, and translates errors into safe diagnostics. `backend/services/generation.py` owns the typed request, Task revision, active runs, interactive responses and monitoring. `scripts/test_generation.py` handles terminal confirmation, progress and optional file saving. All workflow state is in memory.
+
+The Phase 2 preflight read both live capability contracts. New briefs use `ludyte.task-agent` (observed version 1.22.0). The separate `video.generate` contract (version 2) requires an existing prepared prompt for direct reruns. A Task may create a child with this capability. No direct `start_run` is issued.
+
+| Tool | Verified contract and use |
+| --- | --- |
+| `list_capabilities`, `get_capability_contract`, `get_capability_options` | Discover the current Task version and validate the message schema, mode, medium and available account choices before creating a session. |
+| `create_session` | Supply capability ID, version, an empty input and a unique idempotency key. Read `session_id` and `revision`. |
+| `send_message` | Supply the session, client message UUID, idempotency key, expected session revision and typed message. Observe `session_revision` on subsequent Task runs. |
+| `get_session`, `get_run` | Read the session and run by ID. Follow child IDs and inspect `result_refs` for an actual video asset. |
+| `respond_to_interaction` | Supply the run ID, interaction ID, interaction revision, idempotency key and explicit answer. Follow the returned run ID even if it changes. |
+| `wait_for_generations` | Wait for server events using run targets and the returned cursor. The script waits up to 20 seconds per call. Timeout observations continue monitoring. If unavailable in the tool catalog, poll `get_run` using the supplied interval or five seconds. |
+| `cancel_run` | Use only on explicit request with a run ID and a unique idempotency key. |
+
+Account options returned durations 5 through 15 seconds and 30 seconds, ratios 21:9, 9:16, 16:9, 3:4, 4:3 and 1:1, and counts 1 through 5. This service limits requests to one video. The Task contract supports Direct, Ask and Auto. Ask retains plan review. Direct and Auto can still require input. The typed audio choices are `no_audio` and `prompt_only`. The example uses `no_audio` because prompt wording alone does not enforce silence. Live options are checked on every new request. If they change, the script stops and reports available options without choosing a substitute.
+
+A queued run maps to `queued`. Running Task work maps to `planning` and video work to `generating`, including the finishing phase. Open questions and required input take precedence over a successful turn. A successful turn without a video or child is inconclusive. Only a successful video asset completes the workflow. Provider failures and cancellations remain distinct from local wait timeouts.
+
+Writes never retry automatically. Within the same service instance, repeating an uncertain operation with the same payload reuses its key and message ID. A reported revision conflict requires reviewing the updated state before explicitly retrying with a fresh key. The CLI does not persist retry keys. If the process exits before a run ID is returned, inspect the existing Task in Ludyte before starting anything new. Rate limits with retry delays are honored while monitoring. The CLI returns 3 for pending input and 4 for local timeouts.
+
 ## Offline tests
 
 ```sh
 uv run pytest
 ```
 
-The suite uses in-process ASGI requests and mocked discovery. It needs no Ludyte account, network access, or keyring credentials. Use the diagnostic separately for live verification.
+The suite uses in-process ASGI requests and mocked discovery, generation, interactions, waits, and downloads. It needs no Ludyte account, network access, or keyring credentials. Use the diagnostic separately for live verification.
 
 For implementation details, see [FastAPI's MCP extra](https://fastapi.tiangolo.com/tutorial/mcp/) and the [MCP authorization specification](https://modelcontextprotocol.io/specification/latest/basic/authorization).

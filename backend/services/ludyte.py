@@ -1,7 +1,8 @@
-"""Read-only discovery over a shared FastMCP Streamable HTTP client."""
+"""Discovery and tool calls over a shared FastMCP Streamable HTTP client."""
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from typing import Any
@@ -11,9 +12,11 @@ import keyring
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.exceptions import AuthorizationError, MCPError, ToolError
+from jsonschema import Draft202012Validator
 from key_value.aio.stores.keyring import KeyringStore
 from keyring.errors import KeyringError
 from mcp.client.auth import OAuthFlowError
+from mcp.shared.exceptions import RequestTimeoutError
 from mcp.types import Tool
 from pydantic import ValidationError
 
@@ -36,6 +39,28 @@ class ProtocolError(LudyteError):
     pass
 
 
+class OperationTimeout(LudyteConnectionError):
+    pass
+
+
+class ProviderError(LudyteError):
+    """Retain machine-readable recovery hints without exposing provider payloads."""
+
+    def __init__(self, detail: dict[str, Any]):
+        code = detail.get("code")
+        self.code = (
+            code if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,64}", code) else "tool_error"
+        )
+        self.current_revision = detail.get("current_revision")
+        context = detail.get("context") or {}
+        delay = detail.get("retry_after_seconds")
+        if delay is None and isinstance(context, dict):
+            delay = context.get("retry_after_seconds")
+        self.retry_after = delay if isinstance(delay, (float, int)) and delay > 0 else None
+        self.retryable = detail.get("retryable") is True or self.code == "rate_limited"
+        super().__init__(f"Ludyte reported {self.code}.")
+
+
 def _failure(error: Exception) -> LudyteError:
     # FastMCP can wrap transport errors in RuntimeError or a task group.
     if isinstance(error, ExceptionGroup):
@@ -46,14 +71,28 @@ def _failure(error: Exception) -> LudyteError:
         status = error.response.status_code
         if status in (401, 403):
             return AuthenticationError(f"Ludyte denied access (HTTP {status}).")
+        if status == 429:
+            delay = error.response.headers.get("Retry-After", "")
+            return ProviderError(
+                {
+                    "code": "rate_limited",
+                    "retry_after_seconds": int(delay) if delay.isdecimal() else None,
+                }
+            )
         return LudyteConnectionError(f"Ludyte returned HTTP {status}.")
     if isinstance(error, (OAuthFlowError, AuthorizationError)) or (
         isinstance(error, (RuntimeError, OSError))
         and any(word in str(error).lower() for word in ("authoriz", "oauth"))
     ):
         return AuthenticationError("OAuth failed. Check browser consent and the callback port.")
+    if isinstance(error, (TimeoutError, httpx2.TimeoutException, RequestTimeoutError)):
+        return OperationTimeout("MCP request timed out. Its outcome is unknown.")
+    if isinstance(error, MCPError) and isinstance(error.data, dict):
+        detail = error.data.get("error", error.data)
+        if isinstance(detail, dict) and "code" in detail:
+            return ProviderError(detail)
     if isinstance(error, (MCPError, ToolError, ValidationError, json.JSONDecodeError)):
-        return ProtocolError("Ludyte returned an MCP error or invalid discovery data.")
+        return ProtocolError("Ludyte returned an MCP error or invalid data.")
     if isinstance(error.__cause__, Exception):
         return _failure(error.__cause__)
     return LudyteConnectionError("Could not communicate with Ludyte. Check the URL and network.")
@@ -66,7 +105,7 @@ def _sdk_errors() -> Iterator[None]:
         yield
     except LudyteError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - SDK errors can contain secrets
         raise _failure(exc) from None
 
 
@@ -107,6 +146,7 @@ class LudyteClient:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._client: Client | None = None
+        self._tools: dict[str, Tool] = {}
 
     @asynccontextmanager
     async def connect(self) -> AsyncIterator["LudyteClient"]:
@@ -136,8 +176,43 @@ class LudyteClient:
 
     async def list_tools(self) -> list[Tool]:
         with _sdk_errors():
-            async with asyncio.timeout(30):
-                return await self._session.list_tools()
+            async with asyncio.timeout(self.settings.ludyte_operation_timeout):
+                tools = await self._session.list_tools()
+                self._tools = {tool.name: tool for tool in tools}
+                return tools
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Invoke an advertised tool once. Callers decide whether a retry is safe."""
+        if not self._tools:
+            await self.list_tools()
+        if name not in self._tools:
+            raise ProtocolError("The requested MCP tool is unavailable.")
+        with _sdk_errors():
+            schema = self._tools[name].input_schema
+            if not Draft202012Validator(schema).is_valid(arguments):
+                raise ProtocolError("Arguments do not match the advertised tool schema.")
+            limit = timeout if timeout is not None else self.settings.ludyte_operation_timeout
+            async with asyncio.timeout(limit):
+                result = await self._session.call_tool(
+                    name, arguments, timeout=limit, raise_on_error=False
+                )
+            payload = result.structured_content
+            if payload is None and result.content and result.content[0].type == "text":
+                try:
+                    payload = json.loads(result.content[0].text)
+                except json.JSONDecodeError:
+                    if not result.is_error:
+                        raise
+            if result.is_error or (
+                isinstance(payload, dict) and payload.get("error") and "run_id" not in payload
+            ):
+                detail = payload.get("error", payload) if isinstance(payload, dict) else {}
+                raise ProviderError(detail if isinstance(detail, dict) else {})
+            if not isinstance(payload, dict):
+                raise ProtocolError("Expected an object from the MCP tool.")
+            return payload
 
     async def list_capabilities(self, tools: list[Tool]) -> list[dict[str, Any]] | None:
         """Only invoke the advertised, read-only catalog. None means unavailable."""

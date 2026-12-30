@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     ludyte_mcp_url: HttpUrl = HttpUrl("https://mcp.ludyte.com/mcp")
     ludyte_callback_port: int = Field(default=8765, ge=1024, le=65535)
     ludyte_token_storage: Literal["keyring", "memory"] = "keyring"
+    ludyte_operation_timeout: float = Field(default=35, gt=0, allow_inf_nan=False)
+    ludyte_wait_timeout: float = Field(default=1200, gt=0, allow_inf_nan=False)
 
     @field_validator("ludyte_mcp_url")
     @classmethod

@@ -13,3 +13,5 @@ __pycache__/
 *.key
 *token*.json
 *credentials*.json
+
+outputs/
