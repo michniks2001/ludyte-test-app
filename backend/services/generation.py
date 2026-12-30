@@ -1,7 +1,7 @@
 """One interactive Ludyte Task and its video runs, owned by the caller."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -134,11 +134,24 @@ class _Mutation:
     key: str = field(default_factory=lambda: str(uuid4()))
 
 
+class MutationIntent(BaseModel):
+    """The only write fields allowed in a persistent recovery checkpoint."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    operation: Literal["create_session", "send_message", "respond_to_interaction", "cancel_run"]
+    idempotency_key: str
+    client_message_id: str | None = None
+    run_id: str | None = None
+    interaction_id: str | None = None
+    expected_revision: int | None = None
+
+
 class GenerationService:
     """Keep revisions, pending writes and event cursors local to one workflow."""
 
     def __init__(self, client: LudyteClient):
         self.client = client
+        self.before_write: Callable[[MutationIntent], Awaitable[None]] | None = None
         self.tools: set[str] = set()
         self.version = ""
         self.session_id = ""
@@ -222,6 +235,17 @@ class GenerationService:
             raise GenerationError("Resolve the uncertain operation before any other write.")
         self._busy = True
         try:
+            if self.before_write:
+                await self.before_write(
+                    MutationIntent(
+                        operation=name,
+                        idempotency_key=pending.key,
+                        client_message_id=arguments.get("client_message_id"),
+                        run_id=arguments.get("run_id"),
+                        interaction_id=arguments.get("interaction_id"),
+                        expected_revision=arguments.get("expected_revision"),
+                    )
+                )
             return await self.client.call_tool(name, {**arguments, "idempotency_key": pending.key})
         except ProviderError as exc:
             if exc.code == "revision_conflict":
@@ -328,6 +352,23 @@ class GenerationService:
 
     async def refresh(self, run_id: str) -> Run:
         return self._record(await self.client.call_tool("get_run", {"run_id": run_id}), run_id)
+
+    async def reconcile(
+        self, session_id: str, run_id: str, known_children: list[str]
+    ) -> GenerationResult:
+        """Rebuild a Task tree using reads only, before starting a fresh event wait."""
+        root = await self.resume(session_id, run_id)
+        remaining = [*root.child_runs, *known_children]
+        while remaining:
+            child_id = remaining.pop()
+            if child_id not in self.runs:
+                child = await self.refresh(child_id)
+                remaining.extend(child.child_runs)
+        # Stored IDs are flat. Preserve the provider's tree instead of attaching
+        # grandchildren twice when a run has multiple levels of descendants.
+        linked = {rid for run in self.runs.values() for rid in run.child_runs}
+        root.child_runs.extend(rid for rid in known_children if rid not in linked)
+        return self._status()
 
     def validate_answer(self, run_id: str, interaction: Interaction, answer: dict) -> None:
         run = self.runs.get(run_id)

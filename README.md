@@ -1,6 +1,6 @@
 # AI Ad Campaign Generator
 
-This local FastAPI backend turns structured campaign briefs into single-video Ludyte Tasks. The campaign API, read-only connection diagnostic and standalone generation script use the same FastMCP client implementation and desktop OAuth flow. No frontend, database, or MCP server is included.
+This local FastAPI backend turns structured campaign briefs into single-video Ludyte Tasks. The campaign API, read-only connection diagnostic and standalone generation script use the same FastMCP client implementation and desktop OAuth flow. The REST API keeps campaign history in a local SQLite database. The backend is an MCP consumer and has no frontend.
 
 ## Local setup
 
@@ -11,7 +11,7 @@ uv sync --locked
 uv run fastapi dev
 ```
 
-The project uses FastAPI 0.170.4 with the `standard` and `mcp` extras, FastMCP 4.2.12 pulled in by FastAPI, Pydantic Settings, OS keyring storage, and pytest. The lockfile records the resolved versions. There is no separately installed MCP SDK.
+The project uses FastAPI 0.170.4 with the `standard` and `mcp` extras, FastMCP 4.2.12 pulled in by FastAPI, Pydantic Settings, SQLite via aiosqlite, OS keyring storage, and pytest. The lockfile records the resolved versions. There is no separately installed MCP SDK.
 
 Visit [Swagger UI](http://127.0.0.1:8000/docs) or inspect the [OpenAPI schema](http://127.0.0.1:8000/openapi.json). In another terminal, check the server with
 
@@ -25,12 +25,12 @@ Expect HTTP 200 and `{"status":"ok"}`. The [application lifespan](https://fastap
 
 Run `uv run fastapi dev` on the same desktop as the authenticated browser and open [Swagger UI](http://127.0.0.1:8000/docs). Keep the server on loopback with **one worker**. Anyone who can reach this unauthenticated API can use the local Ludyte account, spend credits, and read campaign data.
 
-**A restart or development reload discards all campaigns, in-memory idempotency keys and monitoring tasks. Remote Ludyte work may continue.** Keep the Task page, session ID and Task run ID before editing code or stopping the server. If monitoring stops, check the existing Task or use the standalone resume command below. Creating another campaign and confirming generation can incur another charge.
+**Campaigns survive restarts and development reloads. Local monitoring stops, and remote Ludyte work may continue.** Use the original campaign’s `/resume` endpoint to check an interrupted Task. Creating and confirming a second campaign can incur another charge.
 
 ### Try it in Swagger UI
 
 1. Expand **Campaigns → POST /api/campaigns**, choose **Try it out**, and use the example below. Execute it and copy the returned `campaign_id`. This creates a draft without contacting Ludyte.
-2. Use **GET /api/campaigns/{campaign_id}** to check the stored `brief`, generated `prompt`, and UTC timestamps. UUIDs belong to this server process.
+2. Use **GET /api/campaigns/{campaign_id}** to check the stored `brief`, generated `prompt`, and UTC timestamps. The same UUID identifies the campaign across restarts using the same database.
 3. Only when ready to spend credits, execute **POST /api/campaigns/{campaign_id}/generate** with `{"confirm_generation": true}`. A 202 acknowledges local scheduling. Live capability checks happen before the provider session and message writes.
 4. Execute **GET /api/campaigns/{campaign_id}/status** every few seconds. It returns a cached snapshot. Watch `status`, `monitoring`, `progress_percent`, `estimated_wait_seconds`, and `error`. Provider estimates can be absent or change.
 5. For `awaiting_input`, read `pending_interaction` and its `response_schema`. Pass the exact ID and revision with your own answer to **POST /api/campaigns/{campaign_id}/respond**. If the interaction requires the Task editor, follow `task_url` and check the Task there. The API never chooses a response for you.
@@ -78,23 +78,64 @@ All paths below are relative to `/api/campaigns`. Replace `{id}` with the local 
 | Method | Path | Success | Behavior |
 | --- | --- | --- | --- |
 | POST | collection root | 201 | Create a draft from the campaign brief |
-| GET | collection root | 200 | List stored campaigns, prompts and statuses |
+| GET | collection root | 200 | List stored campaigns, prompts and statuses, newest first |
 | GET | `/{id}` | 200 | Read one campaign |
 | POST | `/{id}/generate` | 202 | Schedule the first generation with `{"confirm_generation":true}` |
 | GET | `/{id}/status` | 200 | Retrieve cached progress, provider IDs, interaction and safe error details |
+| POST | `/{id}/resume` | 202 | Check the existing Task and restart local monitoring if needed. No request body. |
 | POST | `/{id}/respond` | 202 | Schedule a validated answer and resume monitoring |
 | GET | `/{id}/result` | 200 | Return the result, run, asset and content type, plus optional link, expiration and Task page |
 | POST | `/{id}/cancel` | 202 | Request cancellation of a known cancellable run with `{"confirm_cancellation":true}` |
 
-Missing campaigns and unavailable results return 404. Conflicting starts, stale interactions and unavailable cancellation return 409. Invalid bodies, missing confirmations, malformed UUIDs and incompatible answers return 422. Synchronous result refresh failures return 502 for provider errors or 503 for connectivity or authorization issues. Refresh uses `get_run` for the completed video run if the link is missing or expired. A successful refresh that still lacks a usable URL returns metadata with a null link. The API waits at least 30 seconds before another such refresh.
+Missing campaigns and unavailable results return 404. Conflicting starts or resumes, stale interactions and unavailable cancellation return 409. Invalid bodies, missing confirmations, malformed UUIDs and incompatible answers return 422. A provider error during recovery or result refresh returns 502. Connectivity and authorization failures return 503.
 
 ### Campaign lifecycle
 
-The application lifespan owns a shared lazy OAuth/MCP client and an in-memory campaign store. Each campaign has its own `GenerationService`, lock, revisions, run history and pending writes. A confirmed start reserves the draft before scheduling an asyncio task. Only one generation is accepted per campaign. The service holds task references until completion, handles exceptions, and stops local tasks before closing the client. Server shutdown never issues remote cancellation.
+The application lifespan opens SQLite and creates a repository, a campaign service and a shared lazy OAuth/MCP client. Each active campaign has its own `GenerationService`, lock and local task. A confirmed start commits the transition out of `draft` before scheduling the task. Only one generation is accepted per campaign. Shutdown stops local tasks, saves interrupted state, then closes the MCP client and database. It never asks Ludyte to cancel remote work.
 
-The normal sequence is `draft → queued → planning or generating → completed`. Live Direct requests may skip planning. Monitoring follows child runs and pauses for `awaiting_input`. Responses use the interaction revision and follow any returned replacement run. Cancellation is best effort and becomes `cancelled` only on a provider snapshot. A failed start or confirmed provider failure has status `failed` and a safe error code.
+The normal sequence is `draft → queued → planning or generating → completed`. Direct requests may skip planning. Monitoring follows child runs and pauses for `awaiting_input`. Responses use the interaction revision and follow any returned replacement run. Cancellation is best effort and becomes `cancelled` only on a provider snapshot. A failed start or confirmed provider failure has status `failed` and a safe error code.
 
-The separate `monitoring` field distinguishes local scheduling and writes from remote state. `uncertain` means the outcome of a write is unknown. `timed_out` and `disconnected` mean local monitoring stopped. These preserve the last known status and available identifiers. Check the existing Task instead of submitting a new request. The API does not persist or restart monitors after a process restart.
+### SQLite storage
+
+Set `CAMPAIGN_DB_PATH` in the environment or `.env`. The default is `data/campaigns.sqlite3` relative to the working directory. Start from the project root or use an absolute path. The first launch creates the parent directory and tables. Each launch enables foreign keys, sets a five-second busy timeout, requests WAL mode where supported and checks schema version 1 via `PRAGMA user_version`. An unknown version stops startup to protect the data.
+
+| Table | Persistent data |
+| --- | --- |
+| `campaigns` | UUID, validated brief JSON, prompt, status, monitoring, UTC timestamps and safe error |
+| `generations` | One row per started campaign with session and run IDs, revision, children, Task page, progress, estimate, sanitized interaction and pending write checkpoint |
+| `video_results` | One completed result per campaign with result, run and asset IDs, content type and local recording time |
+
+The repository commits related changes in one transaction and validates loaded records with Pydantic. Unchanged progress snapshots leave the timestamp alone. SQLite stores private briefs in plain text. Keep the directory and backups private. The database excludes OAuth credentials, signed download links, raw provider responses and media files. Avoid entering secrets in a brief. The default directory and SQLite sidecars are ignored by Git.
+
+### Recover an existing generation
+
+1. Start the server with the same database. Startup marks interrupted tracking as `disconnected` or a pending write as `uncertain`. It preserves local timeouts and terminal states. It does not authenticate, resume monitoring or submit anything.
+2. Find the UUID in **GET /api/campaigns**. Read **GET /api/campaigns/{id}/status** for the last committed state. These reads never contact Ludyte. For a completed video, go directly to `/result`.
+3. For `disconnected`, `timed_out` or `uncertain` tracking, use **POST /api/campaigns/{id}/resume** in Swagger or the command below. Use the same Ludyte account. This call may prompt for OAuth and waits for the initial provider reads.
+4. A 202 returns the observed state. The service checks the session and Task run with `get_session` and `get_run`, follows child runs and saves any completed result. Active work resumes asynchronously. For `awaiting_input`, review the refreshed interaction before using `/respond`. After a restart, stale answers are blocked until this check. To cancel, refresh the run first and explicitly confirm `/cancel`.
+5. A second resume during monitoring, a draft or terminal campaign, or missing session or Task run IDs returns 409. On a temporary outage, keep the campaign and retry `/resume` when access returns.
+
+```sh
+id=replace-with-campaign-uuid
+curl -X POST "http://127.0.0.1:8000/api/campaigns/$id/resume"
+curl "http://127.0.0.1:8000/api/campaigns/$id/status"
+```
+
+**If a write is uncertain**, check the existing Task via `task_url` or your Ludyte account before taking further action. Before each provider mutation the service commits the operation, idempotency key and applicable client message ID, run, interaction and revision. It records session and Task run IDs as soon as they return. A lost response may mean the remote request succeeded. Recovery never replays the write, creates a session or resends the brief. Without both IDs the service cannot reliably associate a lost submission with a run. An unconfirmed answer still open at the same revision is also blocked. Inspect that Task in Ludyte instead of submitting a duplicate.
+
+### Completed video access
+
+`GET /api/campaigns/{id}/result` uses the stored video run ID to request a fresh link via `get_run` after a restart or when a link expires. Usable links stay in memory. Refresh attempts are spaced at least 30 seconds apart per process and respect longer provider retry delays. If no usable link is available, use the returned asset metadata and Task page. A successful lookup can return 200 with a null link. A failed refresh includes the saved metadata with the 502 or 503 error. Neither outcome removes the completed record. The API never downloads the video automatically.
+
+### Verify persistence or reset locally
+
+Create a draft in Swagger and save the response. Stop the server with Ctrl+C, run `uv run fastapi dev` again, then retrieve the same UUID. Compare the brief, prompt and timestamps. To check recovery without spending credits, use an existing interrupted campaign with both IDs and follow the steps above. Do not call `/generate` for a recovery test.
+
+To start with an empty history, stop all processes using the database and set `CAMPAIGN_DB_PATH` to a new unused file. Restart the server. Restore the old path to return to the previous history. If moving or backing up the closed database, keep any matching `-wal`, `-shm` and `-journal` files with it. Resetting local history cannot stop remote work or prevent charges for a new submission.
+
+### Phase 4 verification
+
+The Swagger restart test preserved the entire draft response, including its UUID and timestamps. For live recovery, an earlier monitoring snapshot of the Phase 3 Builders NYC Task was restored locally after the remote video had already completed. The resume endpoint returned 202 and found the same completed child run and MP4 asset. After another server restart, the result endpoint returned 200 with the same asset and a later link expiration. This simulated the local interruption. Recovery of work still running remotely and pending questions was tested with mocks. No new video was submitted.
 
 ### Phase 3 verification
 
@@ -109,6 +150,7 @@ The defaults work on a desktop with an unlocked OS keyring. To override them, co
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `LUDYTE_MCP_URL` | `https://mcp.ludyte.com/mcp` | Trusted HTTPS MCP endpoint. Credentials, query strings, and fragments are rejected. |
+| `CAMPAIGN_DB_PATH` | `data/campaigns.sqlite3` | Local campaign database path |
 | `APP_ENV` | `development` | Environment name |
 | `LOG_LEVEL` | `INFO` | Backend log level. SDK and HTTP traces are suppressed to protect OAuth data. |
 | `LUDYTE_CALLBACK_PORT` | `8765` | Local browser callback port between 1024 and 65535 |
@@ -180,7 +222,7 @@ To request cancellation of the Task run or its direct video child, add `--cancel
 
 ### Service and live contracts
 
-`backend/services/ludyte.py` owns the authenticated FastMCP connection, checks advertised tool names and input schemas, and translates errors into safe diagnostics. `backend/services/generation.py` owns the typed request, Task revision, active runs, interactive responses and monitoring. `scripts/test_generation.py` handles terminal confirmation, progress and optional file saving. All workflow state is in memory.
+`backend/services/ludyte.py` owns the authenticated FastMCP connection, checks advertised tool names and input schemas, and translates errors into safe diagnostics. `backend/services/generation.py` owns the typed request, Task revision, active runs, interactive responses and monitoring. `scripts/test_generation.py` handles terminal confirmation, progress and optional file saving. The standalone script keeps its workflow in memory and does not write to the campaign database.
 
 The Phase 2 preflight read both live capability contracts. New briefs use `ludyte.task-agent` (observed version 1.22.0). The separate `video.generate` contract (version 2) requires an existing prepared prompt for direct reruns. A Task may create a child with this capability. No direct `start_run` is issued.
 
@@ -212,6 +254,6 @@ The downloaded file decoded successfully. It contained 240 H.264 frames at 24 fp
 uv run pytest
 ```
 
-The suite uses in-process ASGI requests and mocked discovery, generation, interactions, waits, and downloads. The campaign tests cover validation, prompt construction, confirmation, isolation, duplicate prevention, provider errors, cancellation, result refresh and shutdown. It needs no Ludyte account, network access, or keyring credentials. Use the diagnostic separately for live verification.
+The suite uses temporary SQLite files, in-process ASGI requests and mocked discovery, generation, interactions, waits, and downloads. The campaign tests cover validation, prompt construction, confirmation, isolation, duplicate prevention, provider errors, cancellation, result refresh and shutdown. Restart tests reopen the same temporary database across application lifespans and check transaction rollback, uncertain writes, pending interactions and duplicate prevention. It needs no Ludyte account, network access, or keyring credentials. Use the diagnostic separately for live verification.
 
 For implementation details, see [FastAPI's MCP extra](https://fastapi.tiangolo.com/tutorial/mcp/) and the [MCP authorization specification](https://modelcontextprotocol.io/specification/latest/basic/authorization).

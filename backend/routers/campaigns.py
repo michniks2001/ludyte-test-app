@@ -34,17 +34,17 @@ CONFLICT = {
 @router.post("", status_code=201)
 async def create_campaign(brief: CampaignCreate, service: Service) -> Campaign:
     """Store a draft and build its prompt without contacting Ludyte."""
-    return service.create(brief)
+    return await service.create(brief)
 
 
 @router.get("")
 async def list_campaigns(service: Service) -> list[Campaign]:
-    return service.list_campaigns()
+    return await service.list_campaigns()
 
 
 @router.get("/{campaign_id}", responses=NOT_FOUND)
 async def get_campaign(campaign_id: UUID, service: Service) -> Campaign:
-    return service.get(campaign_id)
+    return await service.get(campaign_id)
 
 
 @router.post("/{campaign_id}/generate", status_code=202, responses=CONFLICT)
@@ -58,7 +58,21 @@ async def generate(
 @router.get("/{campaign_id}/status", responses=NOT_FOUND)
 async def generation_status(campaign_id: UUID, service: Service) -> GenerationStatus:
     """Read the cached state without contacting Ludyte."""
-    return service.get(campaign_id)
+    return await service.get(campaign_id)
+
+
+@router.post(
+    "/{campaign_id}/resume",
+    status_code=202,
+    responses={
+        **CONFLICT,
+        502: {"description": "Ludyte could not verify the existing run"},
+        503: {"description": "Ludyte temporarily unavailable"},
+    },
+)
+async def resume(campaign_id: UUID, service: Service) -> GenerationStatus:
+    """Check the existing Task and resume local monitoring. Never submit a new request."""
+    return await service.resume(campaign_id)
 
 
 @router.post("/{campaign_id}/respond", status_code=202, responses=CONFLICT)

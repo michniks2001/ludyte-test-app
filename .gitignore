@@ -15,3 +15,12 @@ __pycache__/
 *credentials*.json
 
 outputs/
+
+# Local campaign storage
+/data/
+*.sqlite3
+*.sqlite
+*.db
+*-journal
+*-wal
+*-shm
