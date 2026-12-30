@@ -329,7 +329,7 @@ class GenerationService:
     async def refresh(self, run_id: str) -> Run:
         return self._record(await self.client.call_tool("get_run", {"run_id": run_id}), run_id)
 
-    async def respond(self, run_id: str, interaction: Interaction, answer: dict) -> Run:
+    def validate_answer(self, run_id: str, interaction: Interaction, answer: dict) -> None:
         run = self.runs.get(run_id)
         if not run or self._status().run_id != run_id or run.question != interaction:
             raise GenerationError("Refresh the pending interaction before answering.")
@@ -340,6 +340,9 @@ class GenerationService:
             "cancel",
         ):
             raise GenerationError("Explicit plan decision required.")
+
+    async def respond(self, run_id: str, interaction: Interaction, answer: dict) -> Run:
+        self.validate_answer(run_id, interaction, answer)
         data = await self._write(
             "respond_to_interaction",
             {
@@ -351,13 +354,14 @@ class GenerationService:
         )
         return self._new_turn(data)
 
-    async def cancel(self, run_id: str) -> Run:
+    def can_cancel(self, run_id: str) -> bool:
         run = self.runs.get(run_id)
-        if (
-            not run
-            or "cancel_run" not in self.tools
-            or run.capability_id not in self._cancel_supported
-        ):
+        return bool(
+            run and "cancel_run" in self.tools and run.capability_id in self._cancel_supported
+        )
+
+    async def cancel(self, run_id: str) -> Run:
+        if not self.can_cancel(run_id):
             raise GenerationError("Cancellation is unavailable for this run.")
         updated = self._record(await self._write("cancel_run", {"run_id": run_id}), run_id)
         self._pending = None

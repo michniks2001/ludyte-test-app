@@ -1,6 +1,6 @@
 # AI Ad Campaign Generator
 
-This Python backend provides a FastAPI health endpoint, a read-only MCP diagnostic and an interactive single-video generation script. The diagnostic signs in through a browser, lists tool definitions and input schemas, and reads the capability catalog. There is no generation endpoint, frontend, database, or MCP server.
+This local FastAPI backend turns structured campaign briefs into single-video Ludyte Tasks. The campaign API, read-only connection diagnostic and standalone generation script use the same FastMCP client implementation and desktop OAuth flow. No frontend, database, or MCP server is included.
 
 ## Local setup
 
@@ -19,7 +19,88 @@ Visit [Swagger UI](http://127.0.0.1:8000/docs) or inspect the [OpenAPI schema](h
 curl -i http://127.0.0.1:8000/api/health
 ```
 
-Expect HTTP 200 and `{"status":"ok"}`. The [application lifespan](https://fastapi.tiangolo.com/advanced/events/) creates the service and closes it on shutdown. The service defers keyring access and network connections until discovery. Health checks require neither Ludyte access nor browser consent.
+Expect HTTP 200 and `{"status":"ok"}`. The [application lifespan](https://fastapi.tiangolo.com/advanced/events/) creates the service and closes it on shutdown. The service defers keyring access and network connections until a provider operation is needed. Health checks require neither Ludyte access nor browser consent.
+
+## Campaign REST API
+
+Run `uv run fastapi dev` on the same desktop as the authenticated browser and open [Swagger UI](http://127.0.0.1:8000/docs). Keep the server on loopback with **one worker**. Anyone who can reach this unauthenticated API can use the local Ludyte account, spend credits, and read campaign data.
+
+**A restart or development reload discards all campaigns, in-memory idempotency keys and monitoring tasks. Remote Ludyte work may continue.** Keep the Task page, session ID and Task run ID before editing code or stopping the server. If monitoring stops, check the existing Task or use the standalone resume command below. Creating another campaign and confirming generation can incur another charge.
+
+### Try it in Swagger UI
+
+1. Expand **Campaigns → POST /api/campaigns**, choose **Try it out**, and use the example below. Execute it and copy the returned `campaign_id`. This creates a draft without contacting Ludyte.
+2. Use **GET /api/campaigns/{campaign_id}** to check the stored `brief`, generated `prompt`, and UTC timestamps. UUIDs belong to this server process.
+3. Only when ready to spend credits, execute **POST /api/campaigns/{campaign_id}/generate** with `{"confirm_generation": true}`. A 202 acknowledges local scheduling. Live capability checks happen before the provider session and message writes.
+4. Execute **GET /api/campaigns/{campaign_id}/status** every few seconds. It returns a cached snapshot. Watch `status`, `monitoring`, `progress_percent`, `estimated_wait_seconds`, and `error`. Provider estimates can be absent or change.
+5. For `awaiting_input`, read `pending_interaction` and its `response_schema`. Pass the exact ID and revision with your own answer to **POST /api/campaigns/{campaign_id}/respond**. If the interaction requires the Task editor, follow `task_url` and check the Task there. The API never chooses a response for you.
+6. When `status` is `completed`, execute **GET /api/campaigns/{campaign_id}/result**. Open the returned HTTPS link privately. It can expire. Do not copy signed URLs into logs, issues, or source control.
+
+### Example requests
+
+The draft body contains the campaign's creative and delivery settings. All fields except `audio_instructions` and `additional_instructions` are required. Text is trimmed and bounded. Supply duration as an integer number of seconds and aspect ratio as a positive width-to-height pair.
+
+```json
+{
+  "campaign_name": "Builders NYC Promotional Campaign",
+  "brand_name": "Builders NYC",
+  "product_description": "A community for developers and technology enthusiasts in New York City.",
+  "target_audience": "Software developers, students, and aspiring founders",
+  "platform": "Instagram Reels",
+  "objective": "Increase event registrations",
+  "tone": "Energetic and welcoming",
+  "visual_style": "Cinematic",
+  "duration_seconds": 10,
+  "aspect_ratio": "9:16",
+  "call_to_action": "Build. Connect. Create.",
+  "audio_policy": "prompt_only",
+  "audio_instructions": "Friendly, energetic voiceover introducing the community.",
+  "additional_instructions": "Show people collaborating on laptops and presenting projects."
+}
+```
+
+The deterministic prompt builder uses the creative fields and includes the exact brand name and call to action. `campaign_name` is an internal label. The service passes duration, ratio, one video, Direct mode, video medium and audio policy as typed settings. It checks the current Task contract and account options before submission. `no_audio` enforces silence and ignores separate voiceover instructions. `prompt_only` permits requested audio but does not guarantee a particular voice or soundtrack. Any music must be original.
+
+An example response to a plan review follows. Replace the ID and revision with the current values. Only choose `approve` after reviewing the plan. Use `cancel` to reject a plan if listed in its schema. Other questions may require different answer fields.
+
+```json
+{
+  "interaction_id": "replace-with-current-id",
+  "revision": 3,
+  "answer": {"decision": "approve"}
+}
+```
+
+### Endpoints
+
+All paths below are relative to `/api/campaigns`. Replace `{id}` with the local campaign UUID.
+
+| Method | Path | Success | Behavior |
+| --- | --- | --- | --- |
+| POST | collection root | 201 | Create a draft from the campaign brief |
+| GET | collection root | 200 | List stored campaigns, prompts and statuses |
+| GET | `/{id}` | 200 | Read one campaign |
+| POST | `/{id}/generate` | 202 | Schedule the first generation with `{"confirm_generation":true}` |
+| GET | `/{id}/status` | 200 | Retrieve cached progress, provider IDs, interaction and safe error details |
+| POST | `/{id}/respond` | 202 | Schedule a validated answer and resume monitoring |
+| GET | `/{id}/result` | 200 | Return the result, run, asset and content type, plus optional link, expiration and Task page |
+| POST | `/{id}/cancel` | 202 | Request cancellation of a known cancellable run with `{"confirm_cancellation":true}` |
+
+Missing campaigns and unavailable results return 404. Conflicting starts, stale interactions and unavailable cancellation return 409. Invalid bodies, missing confirmations, malformed UUIDs and incompatible answers return 422. Synchronous result refresh failures return 502 for provider errors or 503 for connectivity or authorization issues. Refresh uses `get_run` for the completed video run if the link is missing or expired. A successful refresh that still lacks a usable URL returns metadata with a null link. The API waits at least 30 seconds before another such refresh.
+
+### Campaign lifecycle
+
+The application lifespan owns a shared lazy OAuth/MCP client and an in-memory campaign store. Each campaign has its own `GenerationService`, lock, revisions, run history and pending writes. A confirmed start reserves the draft before scheduling an asyncio task. Only one generation is accepted per campaign. The service holds task references until completion, handles exceptions, and stops local tasks before closing the client. Server shutdown never issues remote cancellation.
+
+The normal sequence is `draft → queued → planning or generating → completed`. Live Direct requests may skip planning. Monitoring follows child runs and pauses for `awaiting_input`. Responses use the interaction revision and follow any returned replacement run. Cancellation is best effort and becomes `cancelled` only on a provider snapshot. A failed start or confirmed provider failure has status `failed` and a safe error code.
+
+The separate `monitoring` field distinguishes local scheduling and writes from remote state. `uncertain` means the outcome of a write is unknown. `timed_out` and `disconnected` mean local monitoring stopped. These preserve the last known status and available identifiers. Check the existing Task instead of submitting a new request. The API does not persist or restart monitors after a process restart.
+
+### Phase 3 verification
+
+The local Swagger test created the example draft (201), read its prompt and list entry (200), then scheduled one confirmed generation (202). The cached status moved from `queued` to `generating` and tracked a separate child run before reaching `completed`. The result endpoint returned 404 during generation and 200 with an expiring MP4 link after completion. The downloaded file was 10 seconds long, 540 × 960 at 24 fps, with a non-silent AAC audio track. Sampled frames showed the brand and closing call to action.
+
+That live Direct run required no further input. A separate Swagger test against a mocked provider paused for a question, accepted the example tone at the supplied revision (202), resumed and returned a mock result (200). Cancellation, plan review, error recovery and expired links were tested offline.
 
 ## Configuration
 
@@ -119,12 +200,18 @@ A queued run maps to `queued`. Running Task work maps to `planning` and video wo
 
 Writes never retry automatically. Within the same service instance, repeating an uncertain operation with the same payload reuses its key and message ID. A reported revision conflict requires reviewing the updated state before explicitly retrying with a fresh key. The CLI does not persist retry keys. If the process exits before a run ID is returned, inspect the existing Task in Ludyte before starting anything new. Rate limits with retry delays are honored while monitoring. The CLI returns 3 for pending input and 4 for local timeouts.
 
+### Phase 2 standalone verification
+
+After explicit confirmation, the standalone script created one Task at revision 0 and sent one Builders NYC brief. Direct mode required no further questions or plan approval on this run. The Task reported `starting_generation`, then `wait_for_generations` returned a separate video run in inference. The script followed that child to a successful `video/mp4` asset with an asset ID and expiring download URL. It saved the file under `outputs/`. The URL expiration was approximately 24 hours after completion for this result. Check each result's own expiration.
+
+The downloaded file decoded successfully. It contained 240 H.264 frames at 24 fps, 540 × 960 pixels (9:16), exactly 10 seconds and no audio stream. The closing line read “Build. Connect. Create.” Review generated footage before publication. The sampled frames did not show the Builders NYC name, and a laptop appeared to carry a brand mark despite the brief. Plan review, cancellation and failure recovery were exercised in offline tests.
+
 ## Offline tests
 
 ```sh
 uv run pytest
 ```
 
-The suite uses in-process ASGI requests and mocked discovery, generation, interactions, waits, and downloads. It needs no Ludyte account, network access, or keyring credentials. Use the diagnostic separately for live verification.
+The suite uses in-process ASGI requests and mocked discovery, generation, interactions, waits, and downloads. The campaign tests cover validation, prompt construction, confirmation, isolation, duplicate prevention, provider errors, cancellation, result refresh and shutdown. It needs no Ludyte account, network access, or keyring credentials. Use the diagnostic separately for live verification.
 
 For implementation details, see [FastAPI's MCP extra](https://fastapi.tiangolo.com/tutorial/mcp/) and the [MCP authorization specification](https://modelcontextprotocol.io/specification/latest/basic/authorization).

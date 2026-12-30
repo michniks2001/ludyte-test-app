@@ -19,7 +19,8 @@ def test_health_and_docs_do_not_need_ludyte():
             schema = (await client.get("/openapi.json")).json()
             assert schema["info"]["title"] == "AI Ad Campaign Generator"
             assert schema["info"]["version"] == "0.1.0"
-            assert set(schema["paths"]) == {"/api/health"}
+            assert "/api/health" in schema["paths"]
+            assert "/api/campaigns" in schema["paths"]
             assert (await client.get("/mcp")).status_code == 404
 
     with (
